@@ -320,6 +320,9 @@ function nextEvent(eventJson?: string) {
     if (eventJson != undefined) {
         try {
             let event = JSON.parse(eventJson);
+            // eventID is assigned by the native layer and used to match this
+            // event's sendResult() response to the correct in-flight event.
+            let eventId = event.eventID;
 
             if (event.taskIdentifier) {
                 if (event.connections) {
@@ -342,7 +345,7 @@ function nextEvent(eventJson?: string) {
                         event.userError,
                         event.verboseError
                     );
-                    NativeRover.sendResult(delegate?.uuid, undefined, undefined);
+                    NativeRover.sendResult(eventId, undefined, undefined);
                     requestAnimationFrame(function() {
                         delete delegates[delegateUUID];
                     });
@@ -352,7 +355,7 @@ function nextEvent(eventJson?: string) {
                         event.sessionUUID,
                         event.scrapeRequest,
                         function(scrapeRequest: object, error?: string) {
-                            NativeRover.sendResult(delegate?.uuid, JSON.stringify(scrapeRequest), error);
+                            NativeRover.sendResult(eventId, JSON.stringify(scrapeRequest), error);
                         }
                     );
                     break;
@@ -361,14 +364,14 @@ function nextEvent(eventJson?: string) {
                         event.sessionUUID,
                         event.receipts
                     );
-                    NativeRover.sendResult(delegate?.uuid, undefined, undefined);
+                    NativeRover.sendResult(eventId, undefined, undefined);
                     break;
                 case "roverAnalyticsEvent":
                     delegate.roverAnalyticsEvent(
                         event.name,
                         event.parameters
                     );
-                    NativeRover.sendResult(delegate?.uuid, undefined, undefined);
+                    NativeRover.sendResult(eventId, undefined, undefined);
                     break;
                 case "roverHasStatus":
                     delegate.roverHasStatus(
@@ -381,7 +384,7 @@ function nextEvent(eventJson?: string) {
                         event.tagLog,
                         event.userTag
                     );
-                    NativeRover.sendResult(delegate?.uuid, undefined, undefined);
+                    NativeRover.sendResult(eventId, undefined, undefined);
                     break;
                 case "roverAccountDidLogin":
                     delegate.roverAccountDidLogin(
@@ -392,7 +395,7 @@ function nextEvent(eventJson?: string) {
                         event.cookiesBase64,
                         event.wasUserInteractionRequired,
                         function(error?: string, appInfo?: string) {
-                            NativeRover.sendResult(delegate?.uuid, appInfo, error);
+                            NativeRover.sendResult(eventId, appInfo, error);
                         }
                     );
                     break;
@@ -402,7 +405,7 @@ function nextEvent(eventJson?: string) {
                         event.account,
                         event.appPassword
                     );
-                    NativeRover.sendResult(delegate?.uuid, undefined, undefined);
+                    NativeRover.sendResult(eventId, undefined, undefined);
                     break;
                 }
                 

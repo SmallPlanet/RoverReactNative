@@ -19,6 +19,7 @@ import com.facebook.react.ReactApplication
 import com.facebook.react.ReactInstanceManager
 import com.facebook.react.bridge.ReactContext
 import com.smallplanet.roverandroid.Connection
+import org.json.JSONObject
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -39,39 +40,89 @@ public class RoverModule(private val reactContext: ReactApplicationContext) :
     }
   }
 
+  // Guards all mutable state below. Delegate callbacks arrive on a worker
+  // thread (via JSRoverDelegate) while sendResult/nextEvent arrive on the
+  // RN JS thread, so every read/write of these collections must be done
+  // while holding this lock.
+  private val lock = Any()
+
   private var delegates: HashMap<String, JSRoverDelegate> = hashMapOf()
   private var nextEventPromise: Promise? = null
 
   private var pendingSend = mutableListOf<String>()
-  private var pendingResults: HashMap<String, ((String?, String?) -> Unit)> = hashMapOf()
+  // Keyed by a unique per-event identifier (not delegateUUID) so that
+  // multiple in-flight events for the same delegate cannot overwrite
+  // each other's return callbacks.
+  private var pendingResults: HashMap<String, (String?, String?) -> Unit> = hashMapOf()
+  private var eventIDToDelegate: HashMap<String, String> = hashMapOf()
 
   fun remove(delegateUUID: String) {
-    delegates.remove(delegateUUID)
+    synchronized(lock) {
+      delegates.remove(delegateUUID)
+      val toRemove = eventIDToDelegate.filterValues { it == delegateUUID }.keys
+      for (eventID in toRemove) {
+        pendingResults.remove(eventID)
+        eventIDToDelegate.remove(eventID)
+      }
+    }
   }
 
   fun send(delegateUUID: String,
            argsJson: String,
            returnCallback: (String?, String?) -> Unit) {
-    if (delegates[delegateUUID] == null) {
-      return returnCallback(null, "delegateUUID $delegateUUID does not exist")
+    val eventID = UUID.randomUUID().toString()
+    val eventJson = injectingEventID(argsJson, eventID)
+    if (eventJson == null) {
+      returnCallback(null, "failed to encode event")
+      return
     }
 
-    pendingResults[delegateUUID] = returnCallback
+    var enqueued = false
+    synchronized(lock) {
+      if (delegates[delegateUUID] != null) {
+        pendingResults[eventID] = returnCallback
+        eventIDToDelegate[eventID] = delegateUUID
+        pendingSend.add(eventJson)
+        enqueued = true
+      }
+    }
 
-    pendingSend.add(argsJson)
+    if (!enqueued) {
+      returnCallback(null, "delegateUUID $delegateUUID does not exist")
+      return
+    }
 
     checkSendQueue()
+  }
+
+  private fun injectingEventID(argsJson: String, eventID: String): String? {
+    return try {
+      val event = JSONObject(argsJson)
+      event.put("eventID", eventID)
+      event.toString()
+    } catch (e: Exception) {
+      null
+    }
   }
 
   // MARK: - INTERNAL
 
   fun checkSendQueue() {
-    if (pendingSend.isEmpty() == false) else { return }
-    val nextEventPromise = nextEventPromise ?: return
+    var eventToSend: String? = null
+    var promiseToResolve: Promise? = null
 
-    this.nextEventPromise = null
+    synchronized(lock) {
+      if (pendingSend.isEmpty() == false && nextEventPromise != null) {
+        val promise = nextEventPromise
+        nextEventPromise = null
+        eventToSend = pendingSend.removeAt(0)
+        promiseToResolve = promise
+      }
+    }
 
-    nextEventPromise.resolve(pendingSend.removeAt(0))
+    // Resolve the promise outside the lock so the RN bridge can freely
+    // re-enter the module (e.g. sendResult) without deadlocking.
+    promiseToResolve?.resolve(eventToSend)
   }
 
   @ReactMethod
@@ -82,20 +133,28 @@ public class RoverModule(private val reactContext: ReactApplicationContext) :
 
   @ReactMethod
   fun sendResult(
-    delegateUUID: String,
+    eventID: String,
     argsJson: String?,
     error: String?
   ) {
-    val pendingResult = pendingResults[delegateUUID] ?: return
-    pendingResults.remove(delegateUUID)
-    pendingResult(argsJson, error)
+    var pendingResult: ((String?, String?) -> Unit)? = null
+    synchronized(lock) {
+      pendingResult = pendingResults.remove(eventID)
+      eventIDToDelegate.remove(eventID)
+    }
+
+    // Invoke the callback outside the lock; it may re-enter the module
+    // (e.g. roverDidFinish removes the delegate).
+    pendingResult?.invoke(argsJson, error)
   }
 
   @ReactMethod
   fun nextEvent(
     promise:  Promise
   ) {
-    nextEventPromise = promise
+    synchronized(lock) {
+      nextEventPromise = promise
+    }
 
     checkSendQueue()
   }
@@ -139,11 +198,18 @@ public class RoverModule(private val reactContext: ReactApplicationContext) :
     promise: Promise
   ) {
     pendingGlobalSendDidUpdate = {
+      // Drain the global queue into a local buffer while holding only the
+      // global monitor, then move it into the instance queue under only the
+      // instance lock, so the two locks are never held at once.
+      val events: List<String>
       synchronized(pendingGlobalSend) {
-        for (event in pendingGlobalSend) {
+        events = pendingGlobalSend.toList()
+        pendingGlobalSend = mutableListOf()
+      }
+      synchronized(lock) {
+        for (event in events) {
           pendingSend.add(event)
         }
-        pendingGlobalSend = mutableListOf()
       }
       checkSendQueue()
     }
@@ -229,16 +295,23 @@ public class RoverModule(private val reactContext: ReactApplicationContext) :
     if (delegateUUID.isEmpty()) {
       return promise.reject("ERROR", "invalid delegate uuid")
     }
-    if (delegates[delegateUUID] != null) {
-      return promise.reject("ERROR", "delegateUUID $delegateUUID already exists")
-    }
 
     val delegate = JSRoverDelegate(
       uuid = delegateUUID,
       nativeRover = this
     )
 
-    delegates[delegateUUID] = delegate
+    var exists = false
+    synchronized(lock) {
+      if (delegates[delegateUUID] != null) {
+        exists = true
+      } else {
+        delegates[delegateUUID] = delegate
+      }
+    }
+    if (exists) {
+      return promise.reject("ERROR", "delegateUUID $delegateUUID already exists")
+    }
 
     Rover.collect(
       userId = args.userId,
@@ -322,7 +395,12 @@ public class RoverModule(private val reactContext: ReactApplicationContext) :
     if (delegateUUID.isEmpty()) {
       return promise.reject("ERROR", "invalid delegate uuid")
     }
-    if (delegates[delegateUUID] != null) {
+
+    var exists = false
+    synchronized(lock) {
+      exists = delegates[delegateUUID] != null
+    }
+    if (exists) {
       return promise.reject("ERROR", "delegateUUID $delegateUUID already exists")
     }
 

@@ -41,48 +41,95 @@ class NativeRover: NSObject {
         })
     }
         
+    // Guards all mutable state below. Delegate callbacks arrive on the
+    // main thread (via JSRoverDelegate) while sendResult/nextEvent arrive
+    // on the RN module queue, so every read/write of these collections
+    // must be performed while holding this lock.
+    private let lock = NSLock()
+
     private var delegates: [String: JSRoverDelegate] = [:]
-    
+
     private var nextEventResolveBlock: RCTPromiseResolveBlock?
     private var nextEventRejectBlock: RCTPromiseRejectBlock?
-    
+
     private var pendingSend: [String] = []
+    // Keyed by a unique per-event identifier (not delegateUUID) so that
+    // multiple in-flight events for the same delegate cannot overwrite
+    // each other's return callbacks.
     private var pendingResults: [String: (String?, String?) -> ()] = [:]
-    
+    private var eventIDToDelegate: [String: String] = [:]
+
     override init() {
       super.init()
-      
+
       NativeRover.shared = self
     }
-    
+
     func remove(delegateUUID: String) {
+        lock.lock()
         delegates[delegateUUID] = nil
+        for (eventID, delegate) in eventIDToDelegate where delegate == delegateUUID {
+            pendingResults[eventID] = nil
+            eventIDToDelegate[eventID] = nil
+        }
+        lock.unlock()
     }
-    
+
     func send(_ delegateUUID: String,
               _ argsJson: String,
               _ returnCallback: @escaping (String?, String?) -> ()) {
-        guard let _ = delegates[delegateUUID] else {
+        let eventID = UUID().uuidString
+        guard let eventJson = injectingEventID(argsJson, eventID) else {
+            return returnCallback(nil, "failed to encode event")
+        }
+
+        lock.lock()
+        if delegates[delegateUUID] == nil {
+            lock.unlock()
             return returnCallback(nil, "delegateUUID \(delegateUUID) does not exist")
         }
-        
-        pendingResults[delegateUUID] = returnCallback
-        
-        pendingSend.append(argsJson)
-        
+
+        pendingResults[eventID] = returnCallback
+        eventIDToDelegate[eventID] = delegateUUID
+        pendingSend.append(eventJson)
+        lock.unlock()
+
         checkSendQueue()
     }
-    
+
+    func injectingEventID(_ argsJson: String, _ eventID: String) -> String? {
+        guard let data = argsJson.data(using: .utf8),
+              var event = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+
+        event["eventID"] = eventID
+
+        guard let eventData = try? JSONSerialization.data(withJSONObject: event) else {
+            return nil
+        }
+        return String(data: eventData, encoding: .utf8)
+    }
+
     // MARK: - INTERNAL
-    
+
     func checkSendQueue() {
-        guard pendingSend.isEmpty == false else { return }
-        guard let nextEventResolveBlock = nextEventResolveBlock else { return }
-        
-        self.nextEventResolveBlock = nil
-        self.nextEventRejectBlock = nil
-        
-        nextEventResolveBlock(pendingSend.removeFirst())
+        var eventToSend: String?
+        var resolveBlock: RCTPromiseResolveBlock?
+
+        lock.lock()
+        if pendingSend.isEmpty == false, let resolve = nextEventResolveBlock {
+            nextEventResolveBlock = nil
+            nextEventRejectBlock = nil
+            eventToSend = pendingSend.removeFirst()
+            resolveBlock = resolve
+        }
+        lock.unlock()
+
+        // Resolve the promise outside the lock so the RN bridge can freely
+        // re-enter the module (e.g. sendResult) without deadlocking.
+        if let eventToSend = eventToSend, let resolveBlock = resolveBlock {
+            resolveBlock(eventToSend)
+        }
     }
     
     @objc(uuidv4:)
@@ -92,26 +139,32 @@ class NativeRover: NSObject {
     
     @objc(sendResult:argsJson:error:)
     func sendResult(
-        delegateUUID: String,
+        eventID: String,
         argsJson: String?,
         error: String?
     ) {
-        guard let pendingResult = pendingResults[delegateUUID] else {
-            return
+        lock.lock()
+        let pendingResult = pendingResults.removeValue(forKey: eventID)
+        eventIDToDelegate[eventID] = nil
+        lock.unlock()
+
+        // Invoke the callback outside the lock; it may re-enter the module
+        // (e.g. roverDidFinish removes the delegate).
+        if let pendingResult = pendingResult {
+            pendingResult(argsJson, error)
         }
-        pendingResults[delegateUUID] = nil
-        
-        pendingResult(argsJson, error)
     }
-    
+
     @objc(nextEvent:withRejecter:)
     func nextEvent(
         resolve: @escaping RCTPromiseResolveBlock,
         reject: @escaping RCTPromiseRejectBlock
     ) {
+        lock.lock()
         nextEventResolveBlock = resolve
         nextEventRejectBlock = reject
-        
+        lock.unlock()
+
         checkSendQueue()
     }
         
@@ -160,12 +213,20 @@ class NativeRover: NSObject {
         reject: @escaping RCTPromiseRejectBlock
     ) {
         NativeRover.pendingGlobalSendDidUpdate = {
+            // Drain the global queue into a local buffer while holding only
+            // the global lock, then move it into the instance queue under
+            // only the instance lock, so the two locks are never held at once.
             NativeRover.pendingGlobalSendLock.lock()
-            for event in NativeRover.pendingGlobalSend {
-                self.pendingSend.append(event)
-            }
+            let events = NativeRover.pendingGlobalSend
             NativeRover.pendingGlobalSend = []
             NativeRover.pendingGlobalSendLock.unlock()
+
+            self.lock.lock()
+            for event in events {
+                self.pendingSend.append(event)
+            }
+            self.lock.unlock()
+
             self.checkSendQueue()
         }
         
@@ -246,15 +307,18 @@ class NativeRover: NSObject {
         guard delegateUUID.isEmpty == false else {
             return reject("ERROR", "invalid delegate uuid", nil)
         }
-        guard delegates[delegateUUID] == nil else {
-            return reject("ERROR", "delegateUUID \(delegateUUID) already exists", nil)
-        }
-        
+
         let delegate = JSRoverDelegate(uuid: delegateUUID,
                                        nativeRover: self)
-        
+
+        lock.lock()
+        if delegates[delegateUUID] != nil {
+            lock.unlock()
+            return reject("ERROR", "delegateUUID \(delegateUUID) already exists", nil)
+        }
         delegates[delegateUUID] = delegate
-        
+        lock.unlock()
+
         Rover.shared.collect(userId: args.userId,
                              account: args.account,
                              password: args.password,
@@ -336,13 +400,17 @@ class NativeRover: NSObject {
         guard delegateUUID.isEmpty == false else {
             return reject("ERROR", "invalid delegate uuid", nil)
         }
-        guard delegates[delegateUUID] == nil else {
+
+        lock.lock()
+        let delegateExists = delegates[delegateUUID] != nil
+        lock.unlock()
+        if delegateExists {
             return reject("ERROR", "delegateUUID \(delegateUUID) already exists", nil)
         }
-        
+
         let delegate = JSRoverDelegate(uuid: delegateUUID,
                                        nativeRover: self)
-                
+
         Rover.shared.preconfig(userId: args.userId,
                                merchantId: args.merchantId,
                                javascript: args.javascript,
